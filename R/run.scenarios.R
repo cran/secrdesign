@@ -108,6 +108,9 @@ fullargs <- function (args, default, index, multifit) {
                 if (is.character(tmpargs[[i]]))
                     tmpargs[[i]] <- tmpargs[[i]][1]
             }
+            ## 2026-11-05 keep user's names (model names for fit = "multifit")
+            if (!is.null(names(args)) && length(names(args)) >= nind)
+                names(tmpargs) <- names(args)[1:nind]
             full.args <- tmpargs
         }
     }
@@ -152,7 +155,7 @@ counts <- function(CH) {
     ## modified 2026-09-04 to exclude telemetry
     if (nrow(CH)==0) { ## 2015-01-24
         if (sighting(traps(CH)))
-            c(n = 0, ndet = 0, nmov = 0, dpa = 0,
+            c(n = 0, nsight = 0, nmov = 0, dpa = 0,
               unmarked=0, nonID = 0, nzero = 0)
         else
             c(n=0, ndet=0, nmov=0, dpa = NA, rse = NA, rpsv = NA)
@@ -162,7 +165,7 @@ counts <- function(CH) {
         S <- secrdesign_noccasions(CH, notelem = TRUE)
         K <- secrdesign_ndetector(traps(CH), notelem = TRUE)
         absCH <- abs(CH)[, 1:S, 1:K, drop = FALSE]
-        ndet <- sum(absCH>0)
+        nsight <- sum(absCH)   ## identified sightings (cues) of marked animals
         tsat <- mean(trapsat(CH))
         r2 <- sum(absCH) - n   ## 2020-01-28
         nmoves <- sum(unlist(sapply(moves(CH), function(y) y>0)))
@@ -175,7 +178,7 @@ counts <- function(CH) {
             unmarked <- if (is.null(Tu <- Tu(CH))) NA else sum(Tu)
             nonID <- if (is.null(Tm <- Tm(CH))) NA else sum(Tm)
             nzero <- sum(apply(absCH,1,sum) == 0)
-            c(n = n, ndet = ndet, nmov = nmoves, dpa = dpa,
+            c(n = n, nsight = nsight, nmov = nmoves, dpa = dpa,
               unmarked = unmarked, nonID = nonID, nzero = nzero, 
               tsat = tsat)
         }
@@ -188,57 +191,6 @@ counts <- function(CH) {
               rpsv = RPSV(CH, CC = TRUE), 
               tsat = tsat)
         }
-    }
-}
-
-defaultextractfn <- function(x, ...) {
-
-    if (inherits(x, 'try-error')) {
-        ## null output: dataframe of 0 rows and 0 columns
-        data.frame()
-    }
-    else if (inherits(x, 'capthist')) {
-        ## summarised raw data
-        if (ms(x))
-            unlist(lapply(x, counts))
-        else {
-            gp <- covariates(x)$group
-            if (is.null(gp))
-                counts(x)
-            else
-                unlist(lapply(split(x,gp,dropnullocc=TRUE), counts))
-        }
-    }
-    else if (
-        (inherits(x, 'secr') && !is.null(x$fit)) ||
-        (inherits(x, 'ipsecr') && x$code == 1)
-    ) {
-        ## fitted model:
-        ## default predictions of 'real' parameters
-        out <- predict(x)
-        if (!is.data.frame(out)) {
-            warning ("summarising only first session, group or mixture class")
-            out <- out[[1]]
-        }
-        attr(out, 'counts')   <- counts(x$capthist)
-        attr(out, 'start')    <- x$start
-        attr(out, 'method')   <- x$method
-        attr(out, 'proctime') <- x$proctime
-        attr(out, 'chat')     <- x$details$chat
-        
-        # ipsecr.fit completion 'code' 1 successful, 2 target not within final box, 3 exceeded maximum simulations
-        # nlm() completion 'code' 
-        # optim() completion code 'convergence'
-        if (!is.null(x$fit) && !is.null(x$fit$code))
-            attr(out, 'code')   <- x$fit$code
-        if (!is.null(x$fit) && !is.null(x$fit$convergence))
-            attr(out, 'convergence') <- x$fit$convergence
-
-        out
-    }
-    else {
-        ## null output: dataframe of 0 rows and 0 columns
-        data.frame()
     }
 }
 
@@ -415,10 +367,23 @@ processCH <- function (scenario, CH, fitarg, extractfn, fit, fitfunction, byscen
             fit = TRUE, 
             fitfunction = fitfunction, 
             byscenario = byscenario)   # do not pass ...
+        ## 2026-11-05 model names: names of fit.args if given, otherwise the model
+        ## formulae if they differ, otherwise model1, model2, ...
+        modelnames <- names(fitarg)
+        if (is.null(modelnames) || any(modelnames == "")) {
+            modelnames <- paste0("model", seq_along(fits))
+            if (fitfunction == 'secr.fit') {
+                formulae <- try(sapply(lapply(fitarg, '[[', 'model'), secr:::secr_model.string, NULL),
+                    silent = TRUE)
+                if (!inherits(formulae, 'try-error') &&
+                    length(formulae) == length(fits) &&
+                    length(unique(formulae)) > 1) modelnames <- formulae
+            }
+        }
+        names(fits) <- modelnames
         if (fitfunction == 'secr.fit') {
-            fits <- secrlist(fits)
-            modelnames <- sapply(lapply(fitarg, '[[', 'model'), secr:::secr_model.string, NULL)
-            if (length(unique(modelnames))>1) names(fits) <- modelnames
+            ## a failed fit (try-error) cannot be held in a secrlist; pass a plain list
+            if (!any(sapply(fits, inherits, 'try-error'))) fits <- secrlist(fits, names = modelnames)
         }
         else {
             warning('multifit for non-secr fit returns list of fits rather than secrlist')
@@ -542,7 +507,7 @@ processCH <- function (scenario, CH, fitarg, extractfn, fit, fitfunction, byscen
 }
 #####################
 
-getoutputtype <- function (output) {
+getoutputtype <- function (output, fit = FALSE) {
     typicalrepl <- NULL
     for (i in 1:length(output)) {
         typical <- output[[i]]
@@ -555,7 +520,12 @@ getoutputtype <- function (output) {
 
     ## outputtype: secrfit, predicted, coef, numeric
     outputtype <-
-        if (inherits(typicalrepl, 'secr'))
+        ## 2026-11-05 fit = "multifit" with defaultextractfn: list of estimate tables, one per model
+        if (identical(fit, "multifit") && is.list(typicalrepl) && !is.data.frame(typicalrepl) &&
+                !inherits(typicalrepl, c('secr', 'secrlist', 'ipsecr')) &&
+                all(sapply(typicalrepl, is.data.frame)))
+            'multipredicted'
+        else if (inherits(typicalrepl, 'secr'))
             'secrfit'
     else if (inherits(typicalrepl, 'secrlist'))
         'multifit'
@@ -590,6 +560,7 @@ getoutputclass <- function (outputtype) {
         secrfit     = c("fittedmodels", 'secrdesign', 'list'),
         ipsecrfit   = c("fittedmodels", 'secrdesign', 'list'),
         predicted   = c("estimatetables", 'secrdesign', 'list'),
+        multipredicted = c("estimatetables", "secrdesign", "list"),
         derived     = c("estimatetables", 'secrdesign', 'list'),
         regionN     = c("estimatetables", 'secrdesign', 'list'),
         coef        = c("estimatetables", 'secrdesign', 'list'),
@@ -680,7 +651,7 @@ run.scenarios <- function (
     }
     ##--------------------------------------------------------------------------
     makeoutput <- function (output, scen) {
-        outputtype <- getoutputtype(output)
+        outputtype <- getoutputtype(output, fit)
         if (outputtype == 'selectedstatistics')
             ## collapse replicates within a scenario into a matrix
             output <- lapply(output, do.call, what = rbind)
@@ -1126,7 +1097,7 @@ fit.models <- function (
     
     ##-------------------------------------------
     ## tidy output
-    outputtype <- getoutputtype(output)
+    outputtype <- getoutputtype(output, fit)
     if (outputtype == 'selectedstatistics')
         ## collapse replicates within a scenario into a matrix
         output <- lapply(output, do.call, what = rbind)
